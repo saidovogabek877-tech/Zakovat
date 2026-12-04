@@ -8,10 +8,10 @@ import requests
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 MAIN_ADMIN_ID = 5607350126
-CHANNEL_ID = "@Tanqidist"  # <-- KANAL USERNAME YOKI ID (-100...) NI SHU YERGA YOZING
 DB_FILE = "bot_data.db"
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
-BOT_USERNAME = ""  # Ishga tushganda avtomatik olinadi
+BOT_USERNAME = ""
+BOT_ID = 0
 
 logging.basicConfig(
     level=logging.INFO,
@@ -54,9 +54,9 @@ def send(chat_id, text, **kwargs):
     })
 
 
-def is_subscribed(user_id):
+def is_subscribed(channel_id, user_id):
     res = tg("getChatMember", {
-        "chat_id": CHANNEL_ID,
+        "chat_id": channel_id,
         "user_id": user_id
     })
     if not res.get("ok"):
@@ -106,6 +106,8 @@ def init_db():
         conn.execute("""
             CREATE TABLE IF NOT EXISTS polls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id TEXT NOT NULL,
+                channel_title TEXT DEFAULT '',
                 title TEXT NOT NULL,
                 description TEXT DEFAULT '',
                 channel_message_id INTEGER,
@@ -147,8 +149,14 @@ def init_db():
                 conn.execute(f"ALTER TABLE users ADD COLUMN {col} {definition}")
 
         poll_cols = {row["name"] for row in conn.execute("PRAGMA table_info(polls)")}
-        if "description" not in poll_cols:
-            conn.execute("ALTER TABLE polls ADD COLUMN description TEXT DEFAULT ''")
+        poll_migrations = {
+            "channel_id": "TEXT DEFAULT ''",
+            "channel_title": "TEXT DEFAULT ''",
+            "description": "TEXT DEFAULT ''"
+        }
+        for col, definition in poll_migrations.items():
+            if col not in poll_cols:
+                conn.execute(f"ALTER TABLE polls ADD COLUMN {col} {definition}")
 
 
 def is_admin(user_id):
@@ -224,9 +232,56 @@ def find_reply_user(message_id):
     return row["user_id"] if row else None
 
 
-# ============== OVOZ BERISH (POLL) FUNKSIYALARI ==============
+# ============== KANALNI TEKSHIRISH VA OVOZ BERISH ==============
 
-admin_states = {}  # {admin_id: {"step": ..., ...}}
+admin_states = {}
+
+
+def resolve_channel(message):
+    """
+    Admin yuborgan matn (@username yoki -100...) yoki
+    kanaldan forward qilingan xabar orqali kanalni aniqlaydi.
+    """
+    target = None
+
+    # 1. Kanaldan forward qilingan xabar bo'lsa
+    fwd_chat = message.get("forward_from_chat")
+    if not fwd_chat and message.get("forward_origin"):
+        origin = message["forward_origin"]
+        if origin.get("type") == "channel":
+            fwd_chat = origin.get("chat")
+
+    if fwd_chat and fwd_chat.get("type") == "channel":
+        target = fwd_chat["id"]
+    else:
+        text = (message.get("text") or "").strip()
+        if text.startswith("https://t.me/"):
+            slug = text.replace("https://t.me/", "").split("/")[0].strip()
+            if slug and not slug.startswith("+"):
+                target = "@" + slug
+        elif text.startswith("@") or (text.lstrip("-").isdigit()):
+            target = text
+
+    if not target:
+        return None, None, "Kanal @username ini yozing (masalan: @Tanqidist) yoki kanaldan birorta postni Forward qiling."
+
+    chat_res = tg("getChat", {"chat_id": target})
+    if not chat_res.get("ok"):
+        return None, None, "❌ Kanal topilmadi. Botni kanalga admin qilganingizni va manzil to'g'riligini tekshiring."
+
+    chat_info = chat_res["result"]
+    if chat_info.get("type") != "channel":
+        return None, None, "❌ Bu kanal emas. Iltimos, aynan Telegram kanal yuboring."
+
+    real_id = str(chat_info["id"])
+    title = chat_info.get("title") or chat_info.get("username") or real_id
+
+    # Bot kanalda admin ekanligini tekshirish
+    member_res = tg("getChatMember", {"chat_id": real_id, "user_id": BOT_ID})
+    if not member_res.get("ok") or member_res["result"].get("status") != "administrator":
+        return None, None, f"❌ Bot «{title}» kanalida admin emas! Avval botni kanalga admin qilib qo'shing."
+
+    return real_id, title, None
 
 
 def build_poll_markup(poll_id):
@@ -248,7 +303,6 @@ def build_poll_markup(poll_id):
                 "callback_data": f"vote:{poll_id}:{opt['id']}"
             }])
 
-    # Eng pastga "Botga o'tish" tugmasini qo'shamiz
     if BOT_USERNAME:
         keyboard.append([{
             "text": "🤖 Botga o'tish",
@@ -281,11 +335,11 @@ def format_poll_text(poll_id, title, description="", is_active=1):
     )
 
 
-def create_and_publish_poll(title, description, candidates):
+def create_and_publish_poll(channel_id, channel_title, title, description, candidates):
     with db() as conn:
         cur = conn.execute(
-            "INSERT INTO polls (title, description, is_active) VALUES (?, ?, 1)",
-            (title, description)
+            "INSERT INTO polls (channel_id, channel_title, title, description, is_active) VALUES (?, ?, ?, ?, 1)",
+            (channel_id, channel_title, title, description)
         )
         poll_id = cur.lastrowid
 
@@ -299,7 +353,7 @@ def create_and_publish_poll(title, description, candidates):
     markup = build_poll_markup(poll_id)
 
     res = tg("sendMessage", {
-        "chat_id": CHANNEL_ID,
+        "chat_id": channel_id,
         "text": text,
         "parse_mode": "HTML",
         "reply_markup": markup
@@ -354,7 +408,9 @@ def handle_callback(callback):
             })
             return
 
-    if not is_subscribed(user_id):
+    target_channel = poll["channel_id"]
+
+    if not is_subscribed(target_channel, user_id):
         tg("answerCallbackQuery", {
             "callback_query_id": cb_id,
             "text": "⚠️ Ovoz berish uchun avval kanalga a'zo bo'ling!",
@@ -410,7 +466,7 @@ def handle_callback(callback):
         )
         new_markup = build_poll_markup(poll_id)
         tg("editMessageText", {
-            "chat_id": CHANNEL_ID,
+            "chat_id": target_channel,
             "message_id": poll["channel_message_id"],
             "text": new_text,
             "parse_mode": "HTML",
@@ -624,7 +680,7 @@ def handle_admin_message(message):
         send(
             user_id,
             "👋 <b>Admin paneliga xush kelibsiz!</b>\n\n"
-            "🗳 /poll — kanalga yangi ovoz berish tashlash\n"
+            "🗳 /poll — istalgan kanalga ovoz berish tashlash\n"
             "📊 /results — oxirgi ovoz berish natijalari\n"
             "🔒 /stoppoll — oxirgi ovoz berishni yakunlash\n"
             "📢 /broadcast — barchaga xabar yuborish\n"
@@ -746,9 +802,11 @@ def handle_admin_message(message):
                 rows_text.append(f"{idx}. <b>{opt['name']}</b> — {c} ta ({pct:.1f}%)")
 
         status = "🟢 Faol" if poll["is_active"] else "🔒 Yakunlangan"
+        ch_name = poll["channel_title"] or poll["channel_id"]
         send(
             user_id,
-            f"📊 <b>{poll['title']}</b> ({status})\n\n"
+            f"📊 <b>{poll['title']}</b> ({status})\n"
+            f"📢 Kanal: <b>{ch_name}</b>\n\n"
             + "\n".join(rows_text)
             + f"\n\n👥 Jami ovozlar: <b>{total_votes}</b>",
             parse_mode="HTML"
@@ -768,9 +826,9 @@ def handle_admin_message(message):
 
             conn.execute("UPDATE polls SET is_active = 0 WHERE id = ?", (poll["id"],))
 
-        if poll["channel_message_id"]:
+        if poll["channel_message_id"] and poll["channel_id"]:
             tg("editMessageText", {
-                "chat_id": CHANNEL_ID,
+                "chat_id": poll["channel_id"],
                 "message_id": poll["channel_message_id"],
                 "text": format_poll_text(
                     poll["id"],
@@ -799,11 +857,13 @@ def handle_admin_message(message):
 
     # --- Yangi ovoz berish yaratish ---
     if text == "/poll":
-        admin_states[user_id] = {"step": "poll_title"}
+        admin_states[user_id] = {"step": "poll_channel"}
         send(
             user_id,
-            "🗳 <b>1/3-qadam: Sarlavha</b>\n\n"
-            "Ovoz berish sarlavhasini yozing (masalan: <i>Eng yaxshi talaba kim?</i>):\n\n"
+            "📢 <b>1/4-qadam: Kanalni tanlang</b>\n\n"
+            "Ovoz berish yuboriladigan kanalning <code>@username</code> ini yozing "
+            "(masalan: <code>@Tanqidist</code>) yoki o'sha kanaldan birorta postni shu yerga <b>Forward</b> qiling.\n\n"
+            "<i>Eslatma: Bot o'sha kanalda admin bo'lishi kerak.</i>\n"
             "Bekor qilish uchun /cancel bosing.",
             parse_mode="HTML"
         )
@@ -833,14 +893,34 @@ def handle_admin_message(message):
             send(user_id, f"✅ Xabar <b>{sent_count}</b> ta foydalanuvchiga yetkazildi.", parse_mode="HTML")
             return
 
+        if step == "poll_channel":
+            ch_id, ch_title, err = resolve_channel(message)
+            if err:
+                send(user_id, err, parse_mode="HTML")
+                return
+            admin_states[user_id] = {
+                "step": "poll_title",
+                "channel_id": ch_id,
+                "channel_title": ch_title
+            }
+            send(
+                user_id,
+                f"✅ Kanal tanlandi: <b>{ch_title}</b>\n\n"
+                "🗳 <b>2/4-qadam: Sarlavha</b>\n"
+                "Ovoz berish sarlavhasini yozing (masalan: <i>Eng yaxshi talaba kim?</i>):",
+                parse_mode="HTML"
+            )
+            return
+
         if step == "poll_title":
             if not text:
                 send(user_id, "Sarlavhani matn ko'rinishida yuboring.")
                 return
-            admin_states[user_id] = {"step": "poll_desc", "title": text}
+            admin_states[user_id]["step"] = "poll_desc"
+            admin_states[user_id]["title"] = text
             send(
                 user_id,
-                "📝 <b>2/3-qadam: Knopkalar tepasidagi matn (tavsif)</b>\n\n"
+                "📝 <b>3/4-qadam: Knopkalar tepasidagi matn (tavsif)</b>\n\n"
                 "So'rovnoma nima haqida ekanligi, shartlari yoki qo'shimcha ma'lumotni yozing.\n"
                 "Agar qo'shimcha matn kerak bo'lmasa, <code>-</code> belgisini yuboring.",
                 parse_mode="HTML"
@@ -852,14 +932,11 @@ def handle_admin_message(message):
                 send(user_id, "Matn yuboring yoki o'tkazib yuborish uchun <code>-</code> yozing.", parse_mode="HTML")
                 return
             desc = "" if text == "-" else text
-            admin_states[user_id] = {
-                "step": "poll_candidates",
-                "title": state["title"],
-                "description": desc
-            }
+            admin_states[user_id]["step"] = "poll_candidates"
+            admin_states[user_id]["description"] = desc
             send(
                 user_id,
-                "👥 <b>3/3-qadam: Nomzodlar ro'yxati</b>\n\n"
+                "👥 <b>4/4-qadam: Nomzodlar ro'yxati</b>\n\n"
                 "Nomzodlarni <b>har birini yangi qatordan</b> yozib yuboring (masalan, 10 ta odam):\n\n"
                 "<i>Ali Valiyev\n"
                 "Hasan Husanov\n"
@@ -874,22 +951,24 @@ def handle_admin_message(message):
                 send(user_id, "Kamida 2 ta nomzod kiriting (har birini yangi qatordan).")
                 return
 
+            ch_id = state["channel_id"]
+            ch_title = state["channel_title"]
             title = state["title"]
             description = state["description"]
             admin_states.pop(user_id, None)
 
-            ok, poll_id = create_and_publish_poll(title, description, candidates)
+            ok, poll_id = create_and_publish_poll(ch_id, ch_title, title, description, candidates)
             if ok:
                 send(
                     user_id,
-                    f"✅ Ovoz berish kanalga ({CHANNEL_ID}) muvaffaqiyatli joylandi!\n"
+                    f"✅ Ovoz berish <b>{ch_title}</b> kanaliga muvaffaqiyatli joylandi!\n"
                     f"Nomzodlar soni: <b>{len(candidates)}</b> ta.",
                     parse_mode="HTML"
                 )
             else:
                 send(
                     user_id,
-                    "❌ Kanalga yuborishda xatolik! Bot kanalga admin qilinganini va CHANNEL_ID to'g'riligini tekshiring."
+                    f"❌ «{ch_title}» kanaliga yuborishda xatolik! Bot kanalga xabar yuborish huquqiga ega ekanini tekshiring."
                 )
             return
 
@@ -911,12 +990,10 @@ def handle_message(message):
     chat_id = message["chat"]["id"]
     text = (message.get("text") or "").strip()
 
-    # Admin tekshiruvi
     if is_admin(user_id):
         handle_admin_message(message)
         return
 
-    # Oddiy foydalanuvchi
     ensure_user(sender)
     user = get_user(user_id)
 
@@ -951,7 +1028,7 @@ def handle_message(message):
 # ============== BOTNI ISHGA TUSHIRISH ==============
 
 def main():
-    global BOT_USERNAME
+    global BOT_USERNAME, BOT_ID
     init_db()
 
     tg("deleteWebhook", {"drop_pending_updates": False})
@@ -963,6 +1040,7 @@ def main():
         )
 
     BOT_USERNAME = me["result"].get("username", "")
+    BOT_ID = me["result"].get("id", 0)
     logging.info("Bot ishga tushdi: @%s", BOT_USERNAME)
 
     offset = None
